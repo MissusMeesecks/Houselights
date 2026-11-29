@@ -201,7 +201,7 @@ Guidelines:
 - No quotation marks. No "{{char}}:" name tag. Output only the comment itself.]`;
 // spindle.json
 var spindle_default = {
-  version: "1.0.0",
+  version: "1.0.2",
   name: "Houselights",
   identifier: "houselights",
   author: "MissusMeesecks",
@@ -454,6 +454,10 @@ viewer. With a pinned chat that isn't the one open on screen, reactions are stil
 your default voice: Lumiverse finds a character's voice only for the chat you're looking at.
 Hush and the mic stop speech at once. While a reaction is being read aloud, and for one minimum gap
 after, a Continuous session holds its automatic Looks.
+
+Speaking needs a text-to-speech connection in Lumiverse: open Connections, add one under TTS
+Connections, and make it the default. The mic doesn't need one. The Voice card in the full settings
+has **Test the speaker** and **Test the mic**; each says what it heard, or what's missing.
 
 ## Following your computer from a phone or tablet
 
@@ -1120,6 +1124,328 @@ var SHARED_STYLES = `
   }
 `;
 
+// src/voice.ts
+var STT_PROVIDER_CHOICES = [
+  { id: "default", label: "Lumiverse's Voice & Speech setting" },
+  { id: "whistle", label: "Whistle (runs on your own machine)" },
+  { id: "webspeech", label: "Browser speech recognition" },
+  { id: "connection", label: "Your STT connection" }
+];
+var STT_PHONE_CHOICES = [
+  { id: "auto", label: "Automatic" },
+  ...STT_PROVIDER_CHOICES
+];
+var PROVIDER_NAMES = { webspeech: "Browser speech recognition", whistle: "Whistle", connection: "Your STT connection" };
+var AUTO_ORDER = ["webspeech", "connection", "whistle"];
+function sttCandidates(settings, phone, providers) {
+  const pick = (c) => c === "default" ? undefined : c;
+  if (!phone)
+    return [pick(settings.sttProvider ?? "default")];
+  const choice = settings.sttProviderPhone ?? "auto";
+  if (choice !== "auto")
+    return [pick(choice)];
+  const usable = new Set(providers.filter((p) => p.available).map((p) => p.id));
+  return [undefined, ...AUTO_ORDER.filter((id) => usable.has(id))];
+}
+function sttReasonText(reason) {
+  switch (reason) {
+    case "secureContext":
+      return "needs the page opened over https (or on the computer itself as localhost)";
+    case "microphone":
+      return "this browser gives the page no microphone (phone and tablet browsers allow it only on https pages)";
+    case "audioCapture":
+      return "this browser cannot record audio for it";
+    case "webSpeech":
+      return "this browser has no speech recognition (Firefox does not; Chrome and Safari do)";
+    case "connectionRequired":
+      return "no STT connection is set up in Lumiverse";
+    case "worker":
+    case "wasm":
+    case "crypto":
+      return "this browser is missing something it needs; a current Chrome or Safari has it";
+    default:
+      return reason ? `not available here (${reason})` : "not available here";
+  }
+}
+function spokenText(text, name) {
+  const t = text.trim();
+  if (!name)
+    return t;
+  const prefix = new RegExp(`^\\**${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\**\\s*[:—–-]\\s*`, "i");
+  return t.replace(prefix, "").trim();
+}
+var SPEAK_ERROR_REPEAT_MS = 60000;
+function createVoice(deps) {
+  const { ctx } = deps;
+  const now = deps.now ?? (() => Date.now());
+  const caps = ctx.host?.capabilities ?? {};
+  const tts = ctx.tts && Number(caps["text-to-speech-v1"] ?? 0) >= 1 ? ctx.tts : null;
+  const stt = ctx.stt && Number(caps["speech-to-text-v1"] ?? 0) >= 1 ? ctx.stt : null;
+  let media = null;
+  let speakingNow = tts?.isSpeaking() ?? false;
+  let speechEndedAt = 0;
+  let epoch = 0;
+  let chain = Promise.resolve();
+  let session = null;
+  let lastSpeakError = { message: "", at: 0 };
+  const listeners = new Set;
+  const unsubscribeTts = tts ? tts.subscribe((speaking) => {
+    if (speaking === speakingNow)
+      return;
+    speakingNow = speaking;
+    if (!speaking)
+      speechEndedAt = now();
+    for (const l of listeners) {
+      try {
+        l(speaking);
+      } catch {}
+    }
+  }) : null;
+  async function readGranted() {
+    try {
+      const granted = await ctx.permissions.getGranted();
+      media = granted.includes("media");
+    } catch {
+      media = false;
+    }
+    return media;
+  }
+  readGranted();
+  function providers() {
+    if (!stt)
+      return [];
+    try {
+      return stt.listProviders();
+    } catch {
+      return [];
+    }
+  }
+  const onPhone = () => deps.phone?.() === true;
+  const canSpeak = () => !!tts && media === true && deps.settings().voiceOut;
+  const canListen = () => !!stt && media === true;
+  async function sayText(text, connectionId) {
+    if (!tts)
+      return;
+    const clean = text.trim();
+    if (!clean)
+      return;
+    await tts.speak({ text: clean }, connectionId ? { connectionId } : undefined);
+  }
+  async function sayLine(line, connectionId) {
+    if (!tts)
+      return;
+    if (line.messageId) {
+      try {
+        await tts.speak({ messageId: line.messageId });
+        return;
+      } catch {}
+    }
+    await sayText(spokenText(line.text, line.name), connectionId);
+  }
+  function enqueue(job) {
+    const mine = epoch;
+    chain = chain.then(() => mine === epoch ? job(mine) : undefined).catch((err) => {
+      if (mine !== epoch)
+        return;
+      const message = describeTtsError(err);
+      const at = now();
+      if (message === lastSpeakError.message && at < lastSpeakError.at + SPEAK_ERROR_REPEAT_MS)
+        return;
+      lastSpeakError = { message, at };
+      console.warn("[Houselights] voice: a line could not be spoken:", err);
+      try {
+        deps.onSpeakError?.(message, isNoTtsConnection(err));
+      } catch {}
+    });
+  }
+  return {
+    availability: () => ({ tts: !!tts, stt: !!stt, media, providers: providers() }),
+    refreshPermissions: readGranted,
+    async requestMedia() {
+      try {
+        const granted = await ctx.permissions.request(["media"], {
+          reason: "Voice: to speak reactions aloud, and to hear you when you press the mic. Off until you turn it on. The mic opens only when you press it, for one thing you say."
+        });
+        media = granted.includes("media");
+      } catch {
+        await readGranted();
+      }
+      return media === true;
+    },
+    canSpeak,
+    canListen,
+    speaking: () => speakingNow,
+    listening: () => session !== null,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    speakReaction(result, viewerIdOf, onlyViewerId) {
+      if (!result.ok || !canSpeak())
+        return;
+      const settings = deps.settings();
+      if (result.lines && result.lines.length > 0) {
+        for (const line of result.lines) {
+          const viewerId = viewerIdOf?.(line) ?? null;
+          if (onlyViewerId && viewerId !== onlyViewerId)
+            continue;
+          const connectionId = viewerId ? settings.boxVoices[viewerId] : undefined;
+          enqueue(() => sayLine(line, connectionId || undefined));
+        }
+        return;
+      }
+      if (result.text) {
+        const line = { text: result.text, messageId: result.messageId };
+        enqueue(() => sayLine(line));
+      }
+    },
+    speakText(text) {
+      if (!tts)
+        return Promise.reject(new Error("This Lumiverse cannot speak yet."));
+      if (media !== true)
+        return Promise.reject(new Error("The media permission is not granted."));
+      return sayText(text);
+    },
+    stop() {
+      epoch += 1;
+      chain = Promise.resolve();
+      if (tts && media === true) {
+        try {
+          tts.stop();
+        } catch {}
+      }
+    },
+    listen(callbacks) {
+      if (!stt || media !== true)
+        return false;
+      if (session) {
+        callbacks.onError("The mic is still busy with the last press. Try again in a moment.");
+        return false;
+      }
+      this.stop();
+      const candidates = sttCandidates(deps.settings(), onPhone(), providers());
+      let s = null;
+      let lastErr = null;
+      for (const provider of candidates) {
+        try {
+          s = stt.start({
+            provider,
+            continuous: false,
+            onStatus: (status) => callbacks.onStatus(status.phase, status.progress),
+            onResult: (r) => {
+              if (!r.isFinal)
+                callbacks.onInterim?.(r.text);
+            }
+          });
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!/STT_UNAVAILABLE|STT_PROVIDER_INVALID|not available/i.test(err instanceof Error ? err.message : String(err)))
+            break;
+        }
+      }
+      if (!s) {
+        console.warn("[Houselights] mic: the recogniser would not start:", lastErr);
+        callbacks.onError(describeSttError(lastErr));
+        return false;
+      }
+      session = s;
+      const started = s;
+      s.ready.catch(() => {});
+      s.result.then((t) => callbacks.onTranscript(t.text.trim())).catch((err) => {
+        if (isAbort(err))
+          return;
+        console.warn(`[Houselights] mic: ${started.provider} failed:`, err);
+        callbacks.onError(`${PROVIDER_NAMES[started.provider] ?? started.provider}: ${describeSttError(err)}`);
+      }).finally(() => {
+        if (session === started)
+          session = null;
+        callbacks.onEnd();
+      });
+      return true;
+    },
+    cancelListening() {
+      const s = session;
+      if (!s)
+        return;
+      session = null;
+      try {
+        s.cancel();
+      } catch {}
+    },
+    tickHold() {
+      if (!tts || !deps.settings().voiceOut)
+        return null;
+      if (speakingNow)
+        return "the character is still speaking";
+      const cooldownMs = Math.max(0, deps.settings().cooldownSeconds) * 1000;
+      if (speechEndedAt && now() < speechEndedAt + cooldownMs)
+        return "letting the last line land";
+      return null;
+    },
+    destroy() {
+      this.cancelListening();
+      epoch += 1;
+      unsubscribeTts?.();
+      listeners.clear();
+    }
+  };
+}
+function isAbort(err) {
+  return err instanceof Error && err.name === "AbortError";
+}
+function describeSttError(err, secure = isSecurePage()) {
+  const message = err instanceof Error ? err.message : String(err);
+  const insecure = secure ? "" : " This page is open over plain http, and phone and tablet browsers allow the microphone only on https pages. Lumiverse's Tailscale guide sets up an https address.";
+  if (/STT_BUSY/i.test(message))
+    return "Another extension has the microphone right now.";
+  const unavailable = /STT_UNAVAILABLE:(\w+)/.exec(message);
+  if (unavailable)
+    return `That recogniser ${sttReasonText(unavailable[1])}.${insecure}`;
+  if (/NotAllowed|denied|permission|not-allowed/i.test(message))
+    return `The browser did not allow the microphone. Check the site's microphone permission.${insecure}`;
+  if (/service-not-allowed/i.test(message))
+    return "This browser's speech service is off. Choose another mic recogniser on the Voice card in the full settings.";
+  if (/recognition error: network/i.test(message))
+    return "The browser's speech recognition could not reach its online service.";
+  if (/audio-capture|NotFoundError|device not found/i.test(message))
+    return "The browser found no microphone. Check that one is plugged in, and which one the browser uses for this site.";
+  if (/language-not-supported/i.test(message))
+    return "The browser's speech recognition does not know the language set in Lumiverse's Voice & Speech settings.";
+  if (/No speech detected/i.test(message))
+    return "No speech heard. Press the mic and talk.";
+  if (/STT error 404/i.test(message)) {
+    return "The server answered, but has no transcription service at that address (error 404). Check the API URL on the STT " + "connection in Lumiverse: Lumiverse calls it at <API URL>/audio/transcriptions, so the URL usually ends in /v1.";
+  }
+  if (/STT error 40[13]/i.test(message))
+    return "The server refused the API key (error 401 or 403). Check the key on the STT connection in Lumiverse.";
+  if (/SPINDLE_FRONTEND_INACTIVE/i.test(message))
+    return "Houselights was reloaded. Press the mic again.";
+  return message || "The microphone could not start.";
+}
+function isNoTtsConnection(err) {
+  return /TTS_UNAVAILABLE:connectionRequired/i.test(err instanceof Error ? err.message : String(err));
+}
+function describeTtsError(err) {
+  const message = err instanceof Error ? err.message : String(err);
+  if (isNoTtsConnection(err)) {
+    return "Lumiverse has no text-to-speech connection to speak with. In Lumiverse, open Connections, add one under " + "TTS Connections, and make it the default. Only speaking needs it; the mic does not.";
+  }
+  const unavailable = /TTS_UNAVAILABLE:(\w+)/.exec(message);
+  if (unavailable)
+    return `Lumiverse cannot speak here (${unavailable[1]}).`;
+  if (/SPINDLE_FRONTEND_INACTIVE/i.test(message))
+    return "Houselights was reloaded. Try again.";
+  return message || "Lumiverse could not speak.";
+}
+function isSecurePage() {
+  try {
+    return globalThis.isSecureContext !== false;
+  } catch {
+    return true;
+  }
+}
+
 // src/capture-tab.ts
 var TAB_ICONS = { session: "monitor-play", who: "users", watching: "eye", during: "clapperboard" };
 var HUSH_HELP = "They keep watching. They just can't talk about it.";
@@ -1455,10 +1781,32 @@ function createCaptureTab(deps) {
   const voiceStatus = el("div", { className: "hl-status" });
   const voiceProviders = el("div", { className: "hl-status" });
   const voiceAllowBtn = el("button", { className: "hl-btn", textContent: "Allow voice" });
-  const voiceTestBtn = el("button", { className: "hl-btn", textContent: "Say a test line" });
+  const voiceTestBtn = el("button", { className: "hl-btn", textContent: "Test the speaker" });
+  const voiceMicTestBtn = el("button", { className: "hl-btn", textContent: "Test the mic" });
   const voiceResult = el("div", { className: "hl-status" });
   voiceResult.hidden = true;
+  const voiceHint = el("div", {
+    className: "hl-status",
+    textContent: "To speak, Lumiverse needs a text-to-speech connection: in Lumiverse, open Connections, add one under TTS Connections, " + "and make it the default. Then press Test the speaker. The mic works without one."
+  });
+  voiceHint.hidden = true;
   let ttsConnections = null;
+  let ttsMissing = null;
+  let ttsRefused = false;
+  let micTesting = false;
+  function loadTtsConnections() {
+    const caps = ctx.host?.capabilities ?? {};
+    if (Number(caps["connection-kinds-v1"] ?? 0) < 1 || !ctx.connections)
+      return;
+    ctx.connections.list({ kind: "tts" }).then((list) => {
+      ttsConnections = list.map((c) => ({ id: c.id, name: `${c.name}${c.voice ? ` — ${c.voice}` : ""}` }));
+      ttsMissing = list.length === 0;
+      renderVoice();
+      renderChat();
+    }).catch(() => {
+      ttsConnections = [];
+    });
+  }
   function setVoiceResult(text, kind) {
     voiceResult.className = statusClass(kind);
     voiceResult.textContent = text;
@@ -1471,12 +1819,13 @@ function createCaptureTab(deps) {
       voiceProviders.hidden = true;
       voiceAllowBtn.hidden = true;
       voiceTestBtn.hidden = true;
+      voiceMicTestBtn.hidden = true;
+      voiceHint.hidden = true;
       return;
     }
     const a = v.availability();
-    const caps = ctx.host?.capabilities ?? {};
     const bits = [
-      `Speaking: ${a.tts ? "available" : "not available"}`,
+      `Speaking: ${!a.tts ? "not available" : ttsMissing || ttsRefused ? "needs a TTS connection in Lumiverse" : "available"}`,
       `Listening: ${a.stt ? "available" : "not available"}`,
       `Media permission: ${a.media === null ? "checking…" : a.media ? "granted" : "not granted"}`
     ];
@@ -1485,15 +1834,13 @@ function createCaptureTab(deps) {
     voiceStatus.textContent = bits.join(" · ");
     voiceAllowBtn.hidden = a.media !== false || !a.tts && !a.stt;
     voiceTestBtn.hidden = !(a.tts && a.media === true);
+    voiceMicTestBtn.hidden = !(a.stt && a.media === true);
+    voiceMicTestBtn.textContent = micTesting ? "Stop (interrupt test)" : "Test the mic";
+    voiceHint.hidden = !(a.tts && a.media === true && (ttsMissing === true || ttsRefused));
     voiceProviders.hidden = true;
-    if (a.tts && a.media === true && ttsConnections === null && Number(caps["connection-kinds-v1"] ?? 0) >= 1 && ctx.connections) {
+    if (a.tts && a.media === true && ttsConnections === null) {
       ttsConnections = [];
-      ctx.connections.list({ kind: "tts" }).then((list) => {
-        ttsConnections = list.map((c) => ({ id: c.id, name: `${c.name}${c.voice ? ` — ${c.voice}` : ""}` }));
-        renderChat();
-      }).catch(() => {
-        ttsConnections = [];
-      });
+      loadTtsConnections();
     }
   }
   voiceAllowBtn.addEventListener("click", () => {
@@ -1514,7 +1861,65 @@ function createCaptureTab(deps) {
     if (!v)
       return;
     setVoiceResult("Speaking…", "info");
-    v.speakText("Houselights can speak. This is the default voice of your text-to-speech connection.").then(() => setVoiceResult("Spoke the test line in your default TTS voice, the one reactions use.", "ok")).catch((err) => setVoiceResult(`Could not speak: ${err instanceof Error ? err.message : String(err)}`, "err"));
+    v.speakText("Houselights can speak. This is the default voice of your text-to-speech connection.").then(() => {
+      ttsMissing = false;
+      ttsRefused = false;
+      setVoiceResult("Spoke the test line in your default TTS voice, the one reactions use.", "ok");
+    }).catch((err) => {
+      if (isNoTtsConnection(err))
+        ttsRefused = true;
+      setVoiceResult(`Could not speak: ${describeTtsError(err)}`, "err");
+    }).finally(() => {
+      loadTtsConnections();
+      renderVoice();
+    });
+  });
+  voiceMicTestBtn.addEventListener("click", () => {
+    const v = deps.voice;
+    if (!v)
+      return;
+    if (micTesting) {
+      v.cancelListening();
+      return;
+    }
+    let said = false;
+    const started = v.listen({
+      onStatus: (phase, progress) => {
+        if (phase === "loading") {
+          const pct = typeof progress === "number" && progress > 0 && progress < 1 ? ` ${Math.round(progress * 100)}%` : "";
+          setVoiceResult(`Getting the recogniser ready…${pct} The first time, Whistle downloads its model, which can take a few minutes.`, "info");
+        } else if (phase === "listening")
+          setVoiceResult("Listening. Say one thing, then pause.", "info");
+        else
+          setVoiceResult("Transcribing…", "info");
+      },
+      onInterim: (text) => {
+        if (text.trim())
+          setVoiceResult(`Listening: ${text.trim()}`, "info");
+      },
+      onTranscript: (text) => {
+        said = true;
+        if (text)
+          setVoiceResult(`The mic works. It heard: “${text}”`, "ok");
+        else
+          setVoiceResult("The mic opened but heard nothing. Check which microphone the browser uses for this site, and try again.", "err");
+      },
+      onError: (message) => {
+        said = true;
+        setVoiceResult(`The mic did not work: ${message}`, "err");
+      },
+      onEnd: () => {
+        micTesting = false;
+        if (!said)
+          setVoiceResult("Stopped.", "info");
+        renderVoice();
+      }
+    });
+    if (started) {
+      micTesting = true;
+      setVoiceResult("Getting the recogniser ready…", "info");
+    }
+    renderVoice();
   });
   const mediaKey = createMediaKeyLook({
     onPress: () => {
@@ -1668,7 +2073,8 @@ function createCaptureTab(deps) {
     panel.appendChild(el("div", { className: "hl-btns" }, [openSettings]));
     back.voiceCheck.appendChild(voiceStatus);
     back.voiceCheck.appendChild(voiceProviders);
-    back.voiceCheck.appendChild(el("div", { className: "hl-btns" }, [voiceAllowBtn, voiceTestBtn]));
+    back.voiceCheck.appendChild(voiceHint);
+    back.voiceCheck.appendChild(el("div", { className: "hl-btns" }, [voiceAllowBtn, voiceTestBtn, voiceMicTestBtn]));
     back.voiceCheck.appendChild(voiceResult);
     renderVoice();
     const t = back.troubleshooting;
@@ -3085,6 +3491,16 @@ function createCaptureTab(deps) {
     onLookupStatus(next) {
       lookupStatus = next;
       renderChat();
+    },
+    onVoiceFailure(message, noConnection) {
+      if (noConnection)
+        ttsRefused = true;
+      status = {
+        text: noConnection ? "Could not read the reaction aloud: Lumiverse has no TTS connection. More on the Voice card in the full settings." : `Could not read the reaction aloud: ${message}`,
+        kind: "err"
+      };
+      renderVoice();
+      refresh();
     },
     confirmWatching(text) {
       ctx.sendToBackend({ type: "confirm_watching", text });
@@ -5548,288 +5964,6 @@ function createComposerBridge(api) {
   };
 }
 
-// src/voice.ts
-var STT_PROVIDER_CHOICES = [
-  { id: "default", label: "Lumiverse's Voice & Speech setting" },
-  { id: "whistle", label: "Whistle (runs on your own machine)" },
-  { id: "webspeech", label: "Browser speech recognition" },
-  { id: "connection", label: "Your STT connection" }
-];
-var STT_PHONE_CHOICES = [
-  { id: "auto", label: "Automatic" },
-  ...STT_PROVIDER_CHOICES
-];
-var PROVIDER_NAMES = { webspeech: "Browser speech recognition", whistle: "Whistle", connection: "Your STT connection" };
-var AUTO_ORDER = ["webspeech", "connection", "whistle"];
-function sttCandidates(settings, phone, providers) {
-  const pick = (c) => c === "default" ? undefined : c;
-  if (!phone)
-    return [pick(settings.sttProvider ?? "default")];
-  const choice = settings.sttProviderPhone ?? "auto";
-  if (choice !== "auto")
-    return [pick(choice)];
-  const usable = new Set(providers.filter((p) => p.available).map((p) => p.id));
-  return [undefined, ...AUTO_ORDER.filter((id) => usable.has(id))];
-}
-function sttReasonText(reason) {
-  switch (reason) {
-    case "secureContext":
-      return "needs the page opened over https (or on the computer itself as localhost)";
-    case "microphone":
-      return "this browser gives the page no microphone (phone and tablet browsers allow it only on https pages)";
-    case "audioCapture":
-      return "this browser cannot record audio for it";
-    case "webSpeech":
-      return "this browser has no speech recognition (Firefox does not; Chrome and Safari do)";
-    case "connectionRequired":
-      return "no STT connection is set up in Lumiverse";
-    case "worker":
-    case "wasm":
-    case "crypto":
-      return "this browser is missing something it needs; a current Chrome or Safari has it";
-    default:
-      return reason ? `not available here (${reason})` : "not available here";
-  }
-}
-function spokenText(text, name) {
-  const t = text.trim();
-  if (!name)
-    return t;
-  const prefix = new RegExp(`^\\**${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\**\\s*[:—–-]\\s*`, "i");
-  return t.replace(prefix, "").trim();
-}
-function createVoice(deps) {
-  const { ctx } = deps;
-  const now = deps.now ?? (() => Date.now());
-  const caps = ctx.host?.capabilities ?? {};
-  const tts = ctx.tts && Number(caps["text-to-speech-v1"] ?? 0) >= 1 ? ctx.tts : null;
-  const stt = ctx.stt && Number(caps["speech-to-text-v1"] ?? 0) >= 1 ? ctx.stt : null;
-  let media = null;
-  let speakingNow = tts?.isSpeaking() ?? false;
-  let speechEndedAt = 0;
-  let epoch = 0;
-  let chain = Promise.resolve();
-  let session = null;
-  const listeners = new Set;
-  const unsubscribeTts = tts ? tts.subscribe((speaking) => {
-    if (speaking === speakingNow)
-      return;
-    speakingNow = speaking;
-    if (!speaking)
-      speechEndedAt = now();
-    for (const l of listeners) {
-      try {
-        l(speaking);
-      } catch {}
-    }
-  }) : null;
-  async function readGranted() {
-    try {
-      const granted = await ctx.permissions.getGranted();
-      media = granted.includes("media");
-    } catch {
-      media = false;
-    }
-    return media;
-  }
-  readGranted();
-  function providers() {
-    if (!stt)
-      return [];
-    try {
-      return stt.listProviders();
-    } catch {
-      return [];
-    }
-  }
-  const onPhone = () => deps.phone?.() === true;
-  const canSpeak = () => !!tts && media === true && deps.settings().voiceOut;
-  const canListen = () => !!stt && media === true;
-  async function sayText(text, connectionId) {
-    if (!tts)
-      return;
-    const clean = text.trim();
-    if (!clean)
-      return;
-    await tts.speak({ text: clean }, connectionId ? { connectionId } : undefined);
-  }
-  async function sayLine(line, connectionId) {
-    if (!tts)
-      return;
-    if (line.messageId) {
-      try {
-        await tts.speak({ messageId: line.messageId });
-        return;
-      } catch {}
-    }
-    await sayText(spokenText(line.text, line.name), connectionId);
-  }
-  function enqueue(job) {
-    const mine = epoch;
-    chain = chain.then(() => mine === epoch ? job(mine) : undefined).catch(() => {});
-  }
-  return {
-    availability: () => ({ tts: !!tts, stt: !!stt, media, providers: providers() }),
-    refreshPermissions: readGranted,
-    async requestMedia() {
-      try {
-        const granted = await ctx.permissions.request(["media"], {
-          reason: "Voice: to speak reactions aloud, and to hear you when you press the mic. Off until you turn it on. The mic opens only when you press it, for one thing you say."
-        });
-        media = granted.includes("media");
-      } catch {
-        await readGranted();
-      }
-      return media === true;
-    },
-    canSpeak,
-    canListen,
-    speaking: () => speakingNow,
-    listening: () => session !== null,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    speakReaction(result, viewerIdOf, onlyViewerId) {
-      if (!result.ok || !canSpeak())
-        return;
-      const settings = deps.settings();
-      if (result.lines && result.lines.length > 0) {
-        for (const line of result.lines) {
-          const viewerId = viewerIdOf?.(line) ?? null;
-          if (onlyViewerId && viewerId !== onlyViewerId)
-            continue;
-          const connectionId = viewerId ? settings.boxVoices[viewerId] : undefined;
-          enqueue(() => sayLine(line, connectionId || undefined));
-        }
-        return;
-      }
-      if (result.text) {
-        const line = { text: result.text, messageId: result.messageId };
-        enqueue(() => sayLine(line));
-      }
-    },
-    speakText(text) {
-      if (!tts)
-        return Promise.reject(new Error("This Lumiverse cannot speak yet."));
-      if (media !== true)
-        return Promise.reject(new Error("The media permission is not granted."));
-      return sayText(text);
-    },
-    stop() {
-      epoch += 1;
-      chain = Promise.resolve();
-      if (tts && media === true) {
-        try {
-          tts.stop();
-        } catch {}
-      }
-    },
-    listen(callbacks) {
-      if (!stt || media !== true)
-        return false;
-      if (session)
-        return false;
-      this.stop();
-      const candidates = sttCandidates(deps.settings(), onPhone(), providers());
-      let s = null;
-      let lastErr = null;
-      for (const provider of candidates) {
-        try {
-          s = stt.start({
-            provider,
-            continuous: false,
-            onStatus: (status) => callbacks.onStatus(status.phase, status.progress),
-            onResult: (r) => {
-              if (!r.isFinal)
-                callbacks.onInterim?.(r.text);
-            }
-          });
-          break;
-        } catch (err) {
-          lastErr = err;
-          if (!/STT_UNAVAILABLE|STT_PROVIDER_INVALID|not available/i.test(err instanceof Error ? err.message : String(err)))
-            break;
-        }
-      }
-      if (!s) {
-        console.warn("[Houselights] mic: the recogniser would not start:", lastErr);
-        callbacks.onError(describeSttError(lastErr));
-        return false;
-      }
-      session = s;
-      const started = s;
-      s.ready.catch(() => {});
-      s.result.then((t) => callbacks.onTranscript(t.text.trim())).catch((err) => {
-        if (isAbort(err))
-          return;
-        console.warn(`[Houselights] mic: ${started.provider} failed:`, err);
-        callbacks.onError(`${PROVIDER_NAMES[started.provider] ?? started.provider}: ${describeSttError(err)}`);
-      }).finally(() => {
-        if (session === started)
-          session = null;
-        callbacks.onEnd();
-      });
-      return true;
-    },
-    cancelListening() {
-      const s = session;
-      if (!s)
-        return;
-      session = null;
-      try {
-        s.cancel();
-      } catch {}
-    },
-    tickHold() {
-      if (!tts || !deps.settings().voiceOut)
-        return null;
-      if (speakingNow)
-        return "the character is still speaking";
-      const cooldownMs = Math.max(0, deps.settings().cooldownSeconds) * 1000;
-      if (speechEndedAt && now() < speechEndedAt + cooldownMs)
-        return "letting the last line land";
-      return null;
-    },
-    destroy() {
-      this.cancelListening();
-      epoch += 1;
-      unsubscribeTts?.();
-      listeners.clear();
-    }
-  };
-}
-function isAbort(err) {
-  return err instanceof Error && err.name === "AbortError";
-}
-function describeSttError(err, secure = isSecurePage()) {
-  const message = err instanceof Error ? err.message : String(err);
-  const insecure = secure ? "" : " This page is open over plain http, and phone and tablet browsers allow the microphone only on https pages. Lumiverse's Tailscale guide sets up an https address.";
-  if (/STT_BUSY/i.test(message))
-    return "Another extension has the microphone right now.";
-  const unavailable = /STT_UNAVAILABLE:(\w+)/.exec(message);
-  if (unavailable)
-    return `That recogniser ${sttReasonText(unavailable[1])}.${insecure}`;
-  if (/NotAllowed|denied|permission|not-allowed/i.test(message))
-    return `The browser did not allow the microphone. Check the site's microphone permission.${insecure}`;
-  if (/service-not-allowed/i.test(message))
-    return "This browser's speech service is off. Choose another mic recogniser on the Voice card in the full settings.";
-  if (/recognition error: network/i.test(message))
-    return "The browser's speech recognition could not reach its online service.";
-  if (/No speech detected/i.test(message))
-    return "No speech heard. Press the mic and talk.";
-  if (/SPINDLE_FRONTEND_INACTIVE/i.test(message))
-    return "Houselights was reloaded. Press the mic again.";
-  return message || "The microphone could not start.";
-}
-function isSecurePage() {
-  try {
-    return globalThis.isSecureContext !== false;
-  } catch {
-    return true;
-  }
-}
-
 // src/frontend.ts
 var HUSH_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
   stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8
@@ -5976,7 +6110,12 @@ function setup(ctx) {
       boxVoices: config?.boxVoices ?? {}
     };
   }
-  const voice = createVoice({ ctx, settings: voiceSettings, phone: () => captureTab.isPhone() });
+  const voice = createVoice({
+    ctx,
+    settings: voiceSettings,
+    phone: () => captureTab.isPhone(),
+    onSpeakError: (message, noConnection) => captureTab.onVoiceFailure(message, noConnection)
+  });
   let lastChat = null;
   const composer = createComposerBridge(composerFrom(ctx));
   function chatOpener() {

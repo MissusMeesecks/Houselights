@@ -179,7 +179,10 @@ differ, and what to report, is in [the install guide](docs/install.md#on-a-mac-o
   only for the chat you're looking at. The mic button beside Talk back is push-to-talk: press, say one thing,
   and it's typed into the box for you to send (or, with *Send what the mic heard after a moment* on in
   the Voice settings, sent a few seconds later unless you stop it). Pressing the mic also
-  silences the character. Nothing listens between presses.
+  silences the character. Nothing listens between presses. Speaking needs a text-to-speech connection
+  in Lumiverse (**Connections**, then **TTS Connections**, with one made the default); the mic doesn't.
+  The **Voice** card in the full settings has **Test the speaker** and **Test the mic**, and each says
+  what it heard or exactly what's missing.
 - **Hide widget / Show widget** (the button at the top of the Houselights tab, on by default) shows or hides the widget.
 - **Pop out on start** (the tab's *During the show* section, needs the widget): any Look button that starts a
   session — the tab's, the widget's, the input bar's — also opens the widget in its own always-on-top window.

@@ -292,7 +292,13 @@ export function setup(ctx: SpindleFrontendContext) {
     }
   }
   // `captureTab` is created just below; the mic only asks once someone presses it.
-  const voice = createVoice({ ctx, settings: voiceSettings, phone: () => captureTab.isPhone() })
+  const voice = createVoice({
+    ctx,
+    settings: voiceSettings,
+    phone: () => captureTab.isPhone(),
+    // D-106: with the speaker on and nothing to speak with, the status line says so.
+    onSpeakError: (message, noConnection) => captureTab.onVoiceFailure(message, noConnection),
+  })
   let lastChat: ChatState | null = null
   // D19: Lumiverse's own chat box (composer-v1), shared by the phone toolbar and the input bar's Look.
   const composer = createComposerBridge(composerFrom(ctx))

@@ -116,6 +116,10 @@ your default voice: Lumiverse finds a character's voice only for the chat you're
 Hush and the mic stop speech at once. While a reaction is being read aloud, and for one minimum gap
 after, a Continuous session holds its automatic Looks.
 
+Speaking needs a text-to-speech connection in Lumiverse: open Connections, add one under TTS
+Connections, and make it the default. The mic doesn't need one. The Voice card in the full settings
+has **Test the speaker** and **Test the mic**; each says what it heard, or what's missing.
+
 ## Following your computer from a phone or tablet
 
 With **Follow my computer** on, open the chat on your phone or tablet and reply from there. Type in

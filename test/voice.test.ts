@@ -1,10 +1,20 @@
 import { describe, expect, test } from 'bun:test'
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
-import { createVoice, describeSttError, spokenText, sttCandidates, sttReasonText, type VoiceSettings } from '../src/voice.ts'
+import {
+  createVoice,
+  describeSttError,
+  describeTtsError,
+  isNoTtsConnection,
+  SPEAK_ERROR_REPEAT_MS,
+  spokenText,
+  sttCandidates,
+  sttReasonText,
+  type VoiceSettings,
+} from '../src/voice.ts'
 import type { ReactionResult } from '../src/capture.ts'
 
 /** A fake host: TTS that resolves when told, STT that yields a transcript when told. */
-function fakeHost(opts: { tts?: boolean; stt?: boolean; media?: boolean; failMessageIds?: boolean; providers?: { id: string; available: boolean }[]; refuse?: string[] } = {}) {
+function fakeHost(opts: { tts?: boolean; stt?: boolean; media?: boolean; failMessageIds?: boolean; noTtsConnection?: boolean; providers?: { id: string; available: boolean }[]; refuse?: string[] } = {}) {
   const spoken: { input: unknown; options?: unknown }[] = []
   let ttsListener: ((speaking: boolean) => void) | null = null
   let speakingNow = false
@@ -13,6 +23,7 @@ function fakeHost(opts: { tts?: boolean; stt?: boolean; media?: boolean; failMes
     speak(input: { text?: string; messageId?: string }, options?: unknown) {
       spoken.push({ input, options })
       if (opts.failMessageIds && input.messageId) return Promise.reject(new Error('Not the active chat'))
+      if (opts.noTtsConnection) return Promise.reject(new Error('TTS_UNAVAILABLE:connectionRequired'))
       speakingNow = true
       ttsListener?.(true)
       return new Promise<void>((resolve) => {
@@ -220,7 +231,12 @@ describe('push-to-talk', () => {
     expect(h.tts.stops).toBe(1)
     expect(v.listening()).toBe(true)
     expect(h.sessions[0]?.options).toMatchObject({ provider: 'whistle', continuous: false })
-    expect(v.listen(c.callbacks)).toBe(false) // one at a time
+    // One at a time, and the second press says why it did nothing (D-106).
+    const second: string[] = []
+    expect(v.listen({ onStatus() {}, onTranscript() {}, onError: (m) => second.push(m), onEnd: () => second.push('end') })).toBe(false)
+    expect(second).toHaveLength(1)
+    expect(second[0]).toContain('busy')
+    expect(h.sessions).toHaveLength(1)
     h.sessions[0]!.resolve('  is that a reef? ')
     await settle()
     expect(c.log).toEqual(['text:is that a reef?', 'end'])
@@ -327,5 +343,70 @@ describe('the phone mic (D-057)', () => {
     expect(describeSttError(new Error('Microphone permission denied'), false)).toContain('plain http')
     expect(describeSttError(new Error('Microphone permission denied'), true)).not.toContain('plain http')
     expect(describeSttError(new Error('Speech recognition error: network'))).toContain('online service')
+  })
+})
+
+describe('speaking failures (D-106)', () => {
+  test('the host\'s codes read as plain language', () => {
+    const none = new Error('TTS_UNAVAILABLE:connectionRequired')
+    expect(isNoTtsConnection(none)).toBe(true)
+    expect(isNoTtsConnection(new Error('TTS_UNAVAILABLE:somethingElse'))).toBe(false)
+    const text = describeTtsError(none)
+    expect(text).not.toContain('TTS_UNAVAILABLE')
+    expect(text).toContain('text-to-speech connection')
+    expect(text).toContain('the mic does not')
+    expect(describeTtsError(new Error('TTS_UNAVAILABLE:somethingElse'))).toContain('somethingElse')
+    expect(describeTtsError(new Error('SPINDLE_FRONTEND_INACTIVE'))).toContain('reloaded')
+    expect(describeTtsError('weird')).toBe('weird')
+    expect(describeTtsError(new Error(''))).toBe('Lumiverse could not speak.')
+  })
+  test('a reaction that cannot be spoken is reported once, not once per line, and again after a while', async () => {
+    const h = fakeHost({ noTtsConnection: true })
+    let clock = 1_000_000
+    const reports: { message: string; noConnection: boolean }[] = []
+    const v = createVoice({
+      ctx: h.ctx,
+      settings: () => settings({ voiceOut: true }),
+      now: () => clock,
+      onSpeakError: (message, noConnection) => reports.push({ message, noConnection }),
+    })
+    await settle()
+    const two: ReactionResult = { type: 'reaction', ok: true, lines: [{ name: 'A', text: 'one' }, { name: 'B', text: 'two' }] } as ReactionResult
+    v.speakReaction(two)
+    await settle()
+    expect(reports).toHaveLength(1)
+    expect(reports[0]!.noConnection).toBe(true)
+    expect(reports[0]!.message).toContain('text-to-speech connection')
+    v.speakReaction(two)
+    await settle()
+    expect(reports).toHaveLength(1)
+    clock += SPEAK_ERROR_REPEAT_MS + 1
+    v.speakReaction(two)
+    await settle()
+    expect(reports).toHaveLength(2)
+  })
+  test('a line that falls back from its message to its text is not a failure', async () => {
+    const h = fakeHost({ failMessageIds: true })
+    const reports: string[] = []
+    const v = createVoice({ ctx: h.ctx, settings: () => settings({ voiceOut: true }), onSpeakError: (m) => reports.push(m) })
+    await settle()
+    v.speakReaction({ type: 'reaction', ok: true, text: 'hello', messageId: 'm1' } as ReactionResult)
+    await settle()
+    h.tts.stop()
+    await settle()
+    expect(reports).toEqual([])
+  })
+  test('two browser errors that used to come through raw', () => {
+    expect(describeSttError(new Error('Speech recognition error: audio-capture'))).toContain('no microphone')
+    expect(describeSttError(new Error('Speech recognition error: language-not-supported'))).toContain('language')
+  })
+  test('an STT connection\'s server errors say what to check (D-107)', () => {
+    const notFound = describeSttError(new Error('STT error 404: {"detail":"Not Found"}'))
+    expect(notFound).toContain('error 404')
+    expect(notFound).toContain('/audio/transcriptions')
+    expect(notFound).not.toContain('detail')
+    expect(describeSttError(new Error('STT error 401: unauthorized'))).toContain('API key')
+    // Anything else still comes through as the server gave it.
+    expect(describeSttError(new Error('STT error 500: boom'))).toBe('STT error 500: boom')
   })
 })

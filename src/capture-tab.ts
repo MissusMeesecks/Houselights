@@ -58,6 +58,7 @@ import { icon, type IconName } from './icons.ts'
 const TAB_ICONS: Record<string, IconName> = { session: 'monitor-play', who: 'users', watching: 'eye', during: 'clapperboard' }
 const HUSH_HELP = 'They keep watching. They just can\'t talk about it.'
 import { button, captionHelp, confirmDanger, createUiKit, el, helpRow, helpTip, note, statusClass, statusLines, type HelpContent } from './ui.ts'
+import { describeTtsError, isNoTtsConnection } from './voice.ts'
 import type { Voice } from './voice.ts'
 import type { ComposerBridge } from './composer.ts'
 
@@ -291,6 +292,8 @@ export interface CaptureTab {
   onWatching(state: WatchingState): void
   /** D18: whether looking things up can work here. */
   onLookupStatus(status: LookupStatus): void
+  /** D-106: a reaction could not be read aloud; say why on the status line (the widget shows it too). */
+  onVoiceFailure(message: string, noConnection: boolean): void
   /** D15: confirm a name (the candidate's, or typed). Empty clears what's confirmed. */
   confirmWatching(text: string): void
   dismissWatching(): void
@@ -606,10 +609,44 @@ export function createCaptureTab(deps: CaptureTabDeps): CaptureTab {
   const voiceStatus = el('div', { className: 'hl-status' })
   const voiceProviders = el('div', { className: 'hl-status' })
   const voiceAllowBtn = el('button', { className: 'hl-btn', textContent: 'Allow voice' })
-  const voiceTestBtn = el('button', { className: 'hl-btn', textContent: 'Say a test line' })
+  const voiceTestBtn = el('button', { className: 'hl-btn', textContent: 'Test the speaker' })
+  // D-106: the mic can be tried here too, where its recogniser is chosen. The speaker test was
+  // the only button on this card, so its failure read as "the mic does not work".
+  const voiceMicTestBtn = el('button', { className: 'hl-btn', textContent: 'Test the mic' })
   const voiceResult = el('div', { className: 'hl-status' })
   voiceResult.hidden = true
+  // D-106: what to do about "needs a TTS connection", shown for as long as that is the case.
+  const voiceHint = el('div', {
+    className: 'hl-status',
+    textContent:
+      'To speak, Lumiverse needs a text-to-speech connection: in Lumiverse, open Connections, add one under TTS Connections, ' +
+      'and make it the default. Then press Test the speaker. The mic works without one.',
+  })
+  voiceHint.hidden = true
   let ttsConnections: { id: string; name: string }[] | null = null
+  /** D-106: Lumiverse lists no TTS connection at all. Null: not known. */
+  let ttsMissing: boolean | null = null
+  /**
+   * D-106: Lumiverse refused to speak for want of a connection. It can list connections and still
+   * refuse (none is the default), so only a line that is actually spoken clears this.
+   */
+  let ttsRefused = false
+  let micTesting = false
+  function loadTtsConnections(): void {
+    const caps = (ctx.host?.capabilities ?? {}) as Record<string, number | undefined>
+    if (Number(caps['connection-kinds-v1'] ?? 0) < 1 || !ctx.connections) return
+    void ctx.connections
+      .list({ kind: 'tts' })
+      .then((list) => {
+        ttsConnections = list.map((c) => ({ id: c.id, name: `${c.name}${c.voice ? ` — ${c.voice}` : ''}` }))
+        ttsMissing = list.length === 0
+        renderVoice()
+        renderChat()
+      })
+      .catch(() => {
+        ttsConnections = []
+      })
+  }
   function setVoiceResult(text: string, kind: 'info' | 'ok' | 'err'): void {
     voiceResult.className = statusClass(kind)
     voiceResult.textContent = text
@@ -623,13 +660,14 @@ export function createCaptureTab(deps: CaptureTabDeps): CaptureTab {
       voiceProviders.hidden = true
       voiceAllowBtn.hidden = true
       voiceTestBtn.hidden = true
+      voiceMicTestBtn.hidden = true
+      voiceHint.hidden = true
       return
     }
     const a = v.availability()
-    const caps = (ctx.host?.capabilities ?? {}) as Record<string, number | undefined>
     // D-088: plain words; the reasons and the advice are said once, above, on the Voice card.
     const bits = [
-      `Speaking: ${a.tts ? 'available' : 'not available'}`,
+      `Speaking: ${!a.tts ? 'not available' : ttsMissing || ttsRefused ? 'needs a TTS connection in Lumiverse' : 'available'}`,
       `Listening: ${a.stt ? 'available' : 'not available'}`,
       `Media permission: ${a.media === null ? 'checking…' : a.media ? 'granted' : 'not granted'}`,
     ]
@@ -638,19 +676,15 @@ export function createCaptureTab(deps: CaptureTabDeps): CaptureTab {
     voiceStatus.textContent = bits.join(' · ')
     voiceAllowBtn.hidden = a.media !== false || (!a.tts && !a.stt)
     voiceTestBtn.hidden = !(a.tts && a.media === true)
+    voiceMicTestBtn.hidden = !(a.stt && a.media === true)
+    // D-107: "Stop" alone could read as "stop and use what I said"; it throws the test away.
+    voiceMicTestBtn.textContent = micTesting ? 'Stop (interrupt test)' : 'Test the mic'
+    voiceHint.hidden = !(a.tts && a.media === true && (ttsMissing === true || ttsRefused))
     // D-088 (VOI-037): the recognisers are listed once, on the Voice card, in plain names.
     voiceProviders.hidden = true
-    if (a.tts && a.media === true && ttsConnections === null && Number(caps['connection-kinds-v1'] ?? 0) >= 1 && ctx.connections) {
+    if (a.tts && a.media === true && ttsConnections === null) {
       ttsConnections = []
-      void ctx.connections
-        .list({ kind: 'tts' })
-        .then((list) => {
-          ttsConnections = list.map((c) => ({ id: c.id, name: `${c.name}${c.voice ? ` — ${c.voice}` : ''}` }))
-          renderChat()
-        })
-        .catch(() => {
-          ttsConnections = []
-        })
+      loadTtsConnections()
     }
   }
   voiceAllowBtn.addEventListener('click', () => {
@@ -674,8 +708,62 @@ export function createCaptureTab(deps: CaptureTabDeps): CaptureTab {
     setVoiceResult('Speaking…', 'info')
     void v
       .speakText('Houselights can speak. This is the default voice of your text-to-speech connection.')
-      .then(() => setVoiceResult('Spoke the test line in your default TTS voice, the one reactions use.', 'ok'))
-      .catch((err: unknown) => setVoiceResult(`Could not speak: ${err instanceof Error ? err.message : String(err)}`, 'err'))
+      .then(() => {
+        ttsMissing = false
+        ttsRefused = false
+        setVoiceResult('Spoke the test line in your default TTS voice, the one reactions use.', 'ok')
+      })
+      .catch((err: unknown) => {
+        if (isNoTtsConnection(err)) ttsRefused = true
+        setVoiceResult(`Could not speak: ${describeTtsError(err)}`, 'err')
+      })
+      .finally(() => {
+        // A connection added since the last look shows up without a reload.
+        loadTtsConnections()
+        renderVoice()
+      })
+  })
+  // D-106: one press, one thing said, and the card says what the mic heard or exactly why not.
+  // Nothing is sent to a chat.
+  voiceMicTestBtn.addEventListener('click', () => {
+    const v = deps.voice
+    if (!v) return
+    if (micTesting) {
+      v.cancelListening()
+      return
+    }
+    let said = false
+    const started = v.listen({
+      onStatus: (phase, progress) => {
+        if (phase === 'loading') {
+          const pct = typeof progress === 'number' && progress > 0 && progress < 1 ? ` ${Math.round(progress * 100)}%` : ''
+          setVoiceResult(`Getting the recogniser ready…${pct} The first time, Whistle downloads its model, which can take a few minutes.`, 'info')
+        } else if (phase === 'listening') setVoiceResult('Listening. Say one thing, then pause.', 'info')
+        else setVoiceResult('Transcribing…', 'info')
+      },
+      onInterim: (text) => {
+        if (text.trim()) setVoiceResult(`Listening: ${text.trim()}`, 'info')
+      },
+      onTranscript: (text) => {
+        said = true
+        if (text) setVoiceResult(`The mic works. It heard: “${text}”`, 'ok')
+        else setVoiceResult('The mic opened but heard nothing. Check which microphone the browser uses for this site, and try again.', 'err')
+      },
+      onError: (message) => {
+        said = true
+        setVoiceResult(`The mic did not work: ${message}`, 'err')
+      },
+      onEnd: () => {
+        micTesting = false
+        if (!said) setVoiceResult('Stopped.', 'info')
+        renderVoice()
+      },
+    })
+    if (started) {
+      micTesting = true
+      setVoiceResult('Getting the recogniser ready…', 'info')
+    }
+    renderVoice()
   })
 
   // --- Media-key Look (spike H1 → D-046) ----------------------------------------
@@ -871,7 +959,8 @@ export function createCaptureTab(deps: CaptureTabDeps): CaptureTab {
     // On the full settings page. Voice: what this device offers, and a test line.
     back.voiceCheck.appendChild(voiceStatus)
     back.voiceCheck.appendChild(voiceProviders)
-    back.voiceCheck.appendChild(el('div', { className: 'hl-btns' }, [voiceAllowBtn, voiceTestBtn]))
+    back.voiceCheck.appendChild(voiceHint)
+    back.voiceCheck.appendChild(el('div', { className: 'hl-btns' }, [voiceAllowBtn, voiceTestBtn, voiceMicTestBtn]))
     back.voiceCheck.appendChild(voiceResult)
     renderVoice()
     // Troubleshooting: a drawn frame through the whole path.
@@ -2735,6 +2824,18 @@ export function createCaptureTab(deps: CaptureTabDeps): CaptureTab {
     onLookupStatus(next) {
       lookupStatus = next
       renderChat()
+    },
+    onVoiceFailure(message, noConnection) {
+      if (noConnection) ttsRefused = true
+      // The widget shows this line too, in a small box: the long version is on the Voice card.
+      status = {
+        text: noConnection
+          ? 'Could not read the reaction aloud: Lumiverse has no TTS connection. More on the Voice card in the full settings.'
+          : `Could not read the reaction aloud: ${message}`,
+        kind: 'err',
+      }
+      renderVoice()
+      refresh()
     },
     confirmWatching(text) {
       ctx.sendToBackend({ type: 'confirm_watching', text })

@@ -285,6 +285,14 @@ Off until you turn it on, and only on a Lumiverse build with the speech APIs (th
 permission was added, that section has an **Allow voice** button that asks Lumiverse for it. **Speak
 reactions aloud** is also in the tab's **During the show** section, next to Hush.
 
+The speaker and the mic are separate, and need different things. **Speaking** needs a text-to-speech
+connection in Lumiverse: open **Connections**, add one under **TTS Connections**, and make it the
+default. **The mic** needs no connection unless you choose *Your STT connection* as its recogniser.
+The **Voice** card in the full settings has a button for each: **Test the speaker** says one line
+aloud, and **Test the mic** listens for one thing you say and shows what it heard. Neither sends
+anything to a chat, and each says in words what's missing when it fails. The line above the buttons
+reads *Speaking: needs a TTS connection in Lumiverse* when that's the reason nothing is read aloud.
+
 - **Speaker** (on the widget's buttons): reads each reaction aloud, one line after another. It's an on/off switch, the same one as **Speak reactions aloud** in the
   extension settings, and it's one setting for all your devices: turning it off on one turns it off on
   every open Lumiverse. A reaction is only ever spoken by the window that asked for it, so a phone left
@@ -396,7 +404,7 @@ them):
   character comments once when a hush you pressed ends (on by default). In
   *describe* mode the vision model keeps running during a hush — that's what keeping watching costs.
 - **Voice** — the mic recogniser on your computer and on mobile, sending what the mic heard by
-  itself, and what works here (with **Allow voice** and **Say a test line**).
+  itself, and what works here (with **Allow voice**, **Test the speaker** and **Test the mic**).
 - **Box Seat** — lines per Look, whether a second viewer answers, and the council experiment.
 - **Pinned chat** — whichever chat is open, or one chat you pin.
 - **Web search** — whether Lumiverse lets Houselights search, with **Allow web search**.
@@ -455,5 +463,10 @@ The status line in the tab reports the actual error, in words. The three most co
 - **"Reactions are off for this chat"** — tick **React in this chat**.
 - **"The model returned an empty response … reasoning"** — the connection is thinking even though
   Houselights asked it not to. Pick a light chat model such as Gemma 4.
+- **"Could not read the reaction aloud: Lumiverse has no TTS connection"** — the speaker is on but
+  Lumiverse has nothing to speak with. Add a text-to-speech connection in Lumiverse (**Connections**,
+  then **TTS Connections**) and make it the default. The mic doesn't need one.
+- **The mic does nothing, or you're not sure it works** — press **Test the mic** on the **Voice** card
+  in the full settings. It shows what the mic heard, or the reason it couldn't.
 
 Lumiverse logs under the name **Houselights**.

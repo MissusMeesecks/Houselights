@@ -138,6 +138,8 @@ export interface VoiceDeps {
   settings(): VoiceSettings
   /** D-057: this device is a phone, so the phone's recogniser choice applies. */
   phone?(): boolean
+  /** D-106: a reaction's line could not be spoken. Said once, not for every line. */
+  onSpeakError?(message: string, noConnection: boolean): void
   now?(): number
 }
 
@@ -190,6 +192,9 @@ export function spokenText(text: string, name?: string | null): string {
   return t.replace(prefix, '').trim()
 }
 
+/** D-106: the same speaking failure is reported again only after this long. */
+export const SPEAK_ERROR_REPEAT_MS = 60_000
+
 export function createVoice(deps: VoiceDeps): Voice {
   const { ctx } = deps
   const now = deps.now ?? (() => Date.now())
@@ -203,6 +208,7 @@ export function createVoice(deps: VoiceDeps): Voice {
   let epoch = 0
   let chain: Promise<void> = Promise.resolve()
   let session: SpindleSTTSession | null = null
+  let lastSpeakError = { message: '', at: 0 }
   const listeners = new Set<(speaking: boolean) => void>()
 
   const unsubscribeTts = tts
@@ -269,8 +275,20 @@ export function createVoice(deps: VoiceDeps): Voice {
     const mine = epoch
     chain = chain
       .then(() => (mine === epoch ? job(mine) : undefined))
-      .catch(() => {
-        // One failed line must not block the next.
+      .catch((err: unknown) => {
+        // One failed line must not block the next. D-106: but it is said, once: with the
+        // speaker on and no TTS connection, every reaction used to stay silent with no word why.
+        if (mine !== epoch) return
+        const message = describeTtsError(err)
+        const at = now()
+        if (message === lastSpeakError.message && at < lastSpeakError.at + SPEAK_ERROR_REPEAT_MS) return
+        lastSpeakError = { message, at }
+        console.warn('[Houselights] voice: a line could not be spoken:', err)
+        try {
+          deps.onSpeakError?.(message, isNoTtsConnection(err))
+        } catch {
+          // The listener's failure is its own problem.
+        }
       })
   }
 
@@ -331,7 +349,11 @@ export function createVoice(deps: VoiceDeps): Voice {
     },
     listen(callbacks) {
       if (!stt || media !== true) return false
-      if (session) return false
+      if (session) {
+        // D-106: a press that cannot start says why; it used to do nothing.
+        callbacks.onError('The mic is still busy with the last press. Try again in a moment.')
+        return false
+      }
       // The mic interrupts: the character stops talking before the user starts.
       this.stop()
       // D-057: on a phone set to Automatic, a recogniser the host refuses on the spot
@@ -423,9 +445,43 @@ export function describeSttError(err: unknown, secure: boolean = isSecurePage())
   if (/NotAllowed|denied|permission|not-allowed/i.test(message)) return `The browser did not allow the microphone. Check the site\'s microphone permission.${insecure}`
   if (/service-not-allowed/i.test(message)) return 'This browser\'s speech service is off. Choose another mic recogniser on the Voice card in the full settings.'
   if (/recognition error: network/i.test(message)) return 'The browser\'s speech recognition could not reach its online service.'
+  if (/audio-capture|NotFoundError|device not found/i.test(message)) return 'The browser found no microphone. Check that one is plugged in, and which one the browser uses for this site.'
+  if (/language-not-supported/i.test(message)) return 'The browser\'s speech recognition does not know the language set in Lumiverse\'s Voice & Speech settings.'
   if (/No speech detected/i.test(message)) return 'No speech heard. Press the mic and talk.'
+  // D-107: an STT connection's server answers through Lumiverse as "STT error <status>: <body>".
+  if (/STT error 404/i.test(message)) {
+    return (
+      'The server answered, but has no transcription service at that address (error 404). Check the API URL on the STT ' +
+      'connection in Lumiverse: Lumiverse calls it at <API URL>/audio/transcriptions, so the URL usually ends in /v1.'
+    )
+  }
+  if (/STT error 40[13]/i.test(message)) return 'The server refused the API key (error 401 or 403). Check the key on the STT connection in Lumiverse.'
   if (/SPINDLE_FRONTEND_INACTIVE/i.test(message)) return 'Houselights was reloaded. Press the mic again.'
   return message || 'The microphone could not start.'
+}
+
+/** True when the host refused to speak because no TTS connection is set. */
+export function isNoTtsConnection(err: unknown): boolean {
+  return /TTS_UNAVAILABLE:connectionRequired/i.test(err instanceof Error ? err.message : String(err))
+}
+
+/**
+ * D-106: the host's TTS errors in a line a person can act on. The raw code
+ * (`TTS_UNAVAILABLE:connectionRequired`) used to be shown as it came, under the
+ * mic settings, where it read as "the mic is broken".
+ */
+export function describeTtsError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err)
+  if (isNoTtsConnection(err)) {
+    return (
+      'Lumiverse has no text-to-speech connection to speak with. In Lumiverse, open Connections, add one under ' +
+      'TTS Connections, and make it the default. Only speaking needs it; the mic does not.'
+    )
+  }
+  const unavailable = /TTS_UNAVAILABLE:(\w+)/.exec(message)
+  if (unavailable) return `Lumiverse cannot speak here (${unavailable[1]}).`
+  if (/SPINDLE_FRONTEND_INACTIVE/i.test(message)) return 'Houselights was reloaded. Try again.'
+  return message || 'Lumiverse could not speak.'
 }
 
 /** False only when the browser says so: a plain-http page that is not localhost. */
